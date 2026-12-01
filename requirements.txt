@@ -3,3 +3,4 @@ pymupdf
 pypdf
 pytesseract
 Pillow
+scikit-learn
