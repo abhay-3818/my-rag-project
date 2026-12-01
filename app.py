@@ -135,5 +135,8 @@ if uploaded_file is not None:
         )
 
     except pytesseract.TesseractNotFoundError:
-        st.error(
-            "Tesseract binary nahi mila. Check karo ki `packages.
+        st.error("Tesseract binary nahi mila. packages.txt mein tesseract-ocr check karo.")
+    except Exception as e:
+        st.error(f"Error while processing file: {e}")
+else:
+    st.info("Upar se ek PDF ya image upload karo.")
