@@ -116,7 +116,50 @@ def run_ocr(
     return clean_ocr_text(raw_text)
 
 
-def extract_with_gemini_vision(img: Image.Image, api_key: str, model_name: str = "gemini-3.1-flash") -> str:
+def _find_working_gemini_model(client: genai.Client, preferred_model: str) -> list[str]:
+    candidates = [preferred_model]
+    for fallback in [
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+    ]:
+        if fallback not in candidates:
+            candidates.append(fallback)
+
+    try:
+        listed_names = []
+        for m in client.models.list():
+            name = getattr(m, "name", "") or ""
+            clean_name = name.replace("models/", "")
+            supported = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if not supported or "generateContent" in supported or "generate_content" in supported:
+                if clean_name and "gemini" in clean_name.lower() and "embedding" not in clean_name.lower():
+                    listed_names.append(clean_name)
+
+        # Prioritize flash/pro models from listed models
+        prioritized = sorted(
+            listed_names,
+            key=lambda n: (
+                0 if "flash" in n.lower() else (1 if "pro" in n.lower() else 2),
+                n,
+            ),
+        )
+        for name in prioritized:
+            if name not in candidates:
+                candidates.append(name)
+    except Exception:
+        pass
+
+    return candidates
+
+
+def extract_with_gemini_vision(
+    img: Image.Image,
+    api_key: str,
+    model_name: str = "gemini-3.1-flash",
+) -> tuple[str, str]:
     client = genai.Client(api_key=api_key)
     prompt = (
         "You are reading a student study page (which may include handwritten notes, code, or diagrams). "
@@ -124,11 +167,27 @@ def extract_with_gemini_vision(img: Image.Image, api_key: str, model_name: str =
         "If there is a diagram or tree/flowchart, briefly describe its structure and labeled nodes clearly. "
         "Do not invent information that is not visible on the page."
     )
-    response = client.models.generate_content(
-        model=model_name,
-        contents=[img, prompt],
-    )
-    return clean_ocr_text(response.text or "")
+
+    last_error = None
+    for candidate_model in _find_working_gemini_model(client, model_name):
+        try:
+            response = client.models.generate_content(
+                model=candidate_model,
+                contents=[img, prompt],
+            )
+            cleaned = clean_ocr_text(response.text or "")
+            if cleaned:
+                return cleaned, candidate_model
+        except Exception as e:
+            last_error = e
+            err_str = str(e)
+            if "404" in err_str or "NOT_FOUND" in err_str:
+                continue
+            raise
+
+    if last_error:
+        raise last_error
+    return "", model_name
 
 
 @st.cache_data(show_spinner="Extracting and checking pages...")
@@ -155,10 +214,12 @@ def extract_pages_structured(
 
         if use_gemini_vision and gemini_api_key and diag["status"] != "ok":
             try:
-                vision_text = extract_with_gemini_vision(img, api_key=gemini_api_key, model_name=gemini_model)
+                vision_text, actual_model = extract_with_gemini_vision(
+                    img, api_key=gemini_api_key, model_name=gemini_model
+                )
                 if len(vision_text.strip()) > len(current_text.strip()):
                     current_text = vision_text
-                    method = f"Gemini Vision ({gemini_model})"
+                    method = f"Gemini Vision ({actual_model})"
                     diag = diagnose_page_quality(current_text, used_ocr=False)
                     if diag["status"] != "ok" and len(current_text.split()) >= 10:
                         diag = {
@@ -374,7 +435,7 @@ with st.sidebar:
     )
     gemini_model = st.selectbox(
         "Gemini Vision Model",
-        options=["gemini-3.1-flash", "gemini-3.1-flash-lite"],
+        options=["gemini-3.1-flash", "gemini-3.1-flash-lite", "gemini-2.5-flash"],
         index=0,
     )
     if not gemini_api_key:
