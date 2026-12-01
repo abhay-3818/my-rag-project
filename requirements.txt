@@ -1,2 +1,5 @@
 streamlit
+pymupdf
 pypdf
+pytesseract
+Pillow
