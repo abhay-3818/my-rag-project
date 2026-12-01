@@ -2,7 +2,6 @@ import io
 import re
 from google import genai
 from PIL import Image, ImageEnhance, ImageOps
-import pypdf
 import pymupdf
 import pytesseract
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -26,8 +25,14 @@ def clean_text_basic(text: str) -> str:
     if not text:
         return ""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(
+        r"^(based on the image provided,?\s*)?(here is (a |the )?(transcription|summary)[^:\n]*:\s*)",
+        "",
+        text.strip(),
+        flags=re.IGNORECASE,
+    )
     text = re.sub(r"[~|_`^=]{2,}", " ", text)
-    text = re.sub(r"(?<!\S)[~|`^](?!\S)", " ", text)
+    text = re.sub(r"(?<!\S)[~|`^©£®](?!\S)", " ", text)
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
     lines = [ln for ln in lines if ln]
     merged = "\n".join(lines)
@@ -37,23 +42,30 @@ def clean_text_basic(text: str) -> str:
 def looks_garbled_or_incomplete(text: str) -> bool:
     tokens = re.findall(r"\S+", text or "")
     words = re.findall(r"[A-Za-z0-9]+", text or "")
-    if len(words) < 15:
+    if len(words) < 18:
         return True
 
-    valid_short = {
-        "a", "i", "is", "in", "it", "to", "of", "on", "or",
-        "an", "as", "at", "by", "be", "we", "he", "no", "so", "if", "up",
+    common_words = {
+        "a", "i", "is", "in", "it", "to", "of", "on", "or", "an", "as", "at",
+        "by", "be", "we", "he", "no", "so", "if", "up", "the", "and", "for",
+        "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
+        "our", "out", "day", "get", "has", "him", "his", "how", "man", "new",
+        "now", "old", "see", "two", "way", "who", "boy", "did", "its", "let",
+        "put", "say", "she", "too", "use", "tree", "node", "root", "left",
+        "right", "order", "binary", "traversal", "sub", "subtree", "visit",
     }
-    readable_words = [
-        w for w in words
-        if (len(w) >= 3 and re.search(r"[aeiouAEIOU]", w)) or (w.lower() in valid_short)
-    ]
-    readable_ratio = len(readable_words) / max(1, len(words))
 
-    noisy_tokens = [t for t in tokens if re.search(r"[@#%^&*_=+~`|<>\\]", t)]
+    known_hits = sum(1 for w in words if w.lower() in common_words)
+    known_ratio = known_hits / max(1, len(words))
+
+    noisy_tokens = [t for t in tokens if re.search(r"[@#%^&*_=+~`|<>\\©£]", t)]
     symbol_ratio = len(noisy_tokens) / max(1, len(tokens))
 
-    return readable_ratio < 0.65 or symbol_ratio > 0.12
+    # Short choppy words like 2-letter nonsense
+    short_choppy = sum(1 for w in words if len(w) <= 2 and w.lower() not in common_words)
+    choppy_ratio = short_choppy / max(1, len(words))
+
+    return known_ratio < 0.14 or symbol_ratio > 0.08 or choppy_ratio > 0.25
 
 
 def preprocess_for_ocr(img: Image.Image) -> Image.Image:
@@ -71,7 +83,13 @@ def run_ocr(img: Image.Image, dpi_mode: str = "Gentle (Handwriting/Scan)", psm: 
 
 def _candidate_models(client: genai.Client, preferred: str) -> list[str]:
     models = [preferred]
-    for m in ["gemini-3.1-flash-lite", "gemini-3-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
+    for m in [
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+    ]:
         if m not in models:
             models.append(m)
     try:
@@ -89,13 +107,17 @@ def _candidate_models(client: genai.Client, preferred: str) -> list[str]:
     return models
 
 
-def extract_with_vision(img: Image.Image, api_key: str, preferred_model: str = "gemini-3.1-flash") -> tuple[str, str]:
+def extract_with_vision(
+    img: Image.Image,
+    api_key: str,
+    preferred_model: str = "gemini-3.1-flash",
+) -> tuple[str, str]:
     client = genai.Client(api_key=api_key)
     prompt = (
-        "Read this student study page (which may contain handwritten notes, diagrams, or printed text). "
-        "Write clear, accurate, readable text in plain English/DSA terminology without garbled characters. "
-        "If there is a tree, flowchart, or diagram, clearly state the nodes, connections, or traversal order shown. "
-        "Stick strictly to what is visible on the page."
+        "Transcribe this student study page cleanly and accurately. "
+        "Start directly with the notes content—do NOT write intro phrases like 'Based on the image'. "
+        "Use proper English/DSA words (Tree, Binary Tree, Root, Left Subtree, Right Subtree, Preorder, Inorder, Postorder, Traversal) "
+        "and avoid garbled symbols or random letters. Describe any tree/diagram nodes and structure clearly."
     )
     last_err = None
     for model_name in _candidate_models(client, preferred_model):
@@ -135,11 +157,13 @@ def process_document(
 
         if smart_vision_enabled and api_key and needs_attention and img is not None:
             try:
-                vision_text, used_model = extract_with_vision(img, api_key=api_key, preferred_model=preferred_model)
+                vision_text, used_model = extract_with_vision(
+                    img, api_key=api_key, preferred_model=preferred_model
+                )
                 if vision_text.strip():
                     final_text = vision_text
                     method = f"AI Notes Reader ({used_model})"
-                    needs_attention = False
+                    needs_attention = looks_garbled_or_incomplete(final_text)
             except Exception as e:
                 final_text = f"{final_text}\n[Note: AI Vision temporarily unavailable: {e}]".strip()
 
@@ -162,11 +186,11 @@ def process_document(
         embedded_txt = clean_text_basic(page.get_text("text") or "")
         pil_img = None
 
-        if len(embedded_txt.split()) < 15 or looks_garbled_or_incomplete(embedded_txt) or smart_vision_enabled:
+        if len(embedded_txt.split()) < 18 or looks_garbled_or_incomplete(embedded_txt) or smart_vision_enabled:
             pix = page.get_pixmap(dpi=dpi)
             pil_img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
 
-        if len(embedded_txt.split()) >= 15 and not looks_garbled_or_incomplete(embedded_txt):
+        if len(embedded_txt.split()) >= 18 and not looks_garbled_or_incomplete(embedded_txt):
             pages.append(resolve_page(pil_img, embedded_txt, "PDF Text", idx + 1))
         else:
             ocr_txt = run_ocr(pil_img, dpi_mode=preprocess_mode, psm=psm) if pil_img else ""
@@ -255,8 +279,16 @@ with st.sidebar:
         st.info("Secrets mein GEMINI_API_KEY add karne par handwriting & diagrams aur behtar padhe jayenge.")
 
     with st.expander("Advanced Settings (Optional)"):
-        preferred_model = st.selectbox("AI Model", ["gemini-3.1-flash", "gemini-3.1-flash-lite", "gemini-2.5-flash"], index=0)
-        preprocess_mode = st.selectbox("OCR Filter", ["Gentle (Handwriting/Scan)", "Hard Threshold (Printed/Clean)"], index=0)
+        preferred_model = st.selectbox(
+            "AI Model",
+            ["gemini-3.1-flash", "gemini-3.1-flash-lite", "gemini-2.5-flash"],
+            index=0,
+        )
+        preprocess_mode = st.selectbox(
+            "OCR Filter",
+            ["Gentle (Handwriting/Scan)", "Hard Threshold (Printed/Clean)"],
+            index=0,
+        )
         dpi = st.select_slider("Scan DPI", options=[150, 200, 250, 300], value=250)
         psm = st.selectbox("OCR Layout Mode", options=[6, 4, 3, 11], index=0)
         chunk_size = st.slider("Chunk Size", 300, 1500, 700, 100)
