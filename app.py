@@ -257,7 +257,7 @@ with st.sidebar:
     with st.expander("Advanced Settings (Optional)"):
         preferred_model = st.selectbox("AI Model", ["gemini-3.1-flash", "gemini-3.1-flash-lite", "gemini-2.5-flash"], index=0)
         preprocess_mode = st.selectbox("OCR Filter", ["Gentle (Handwriting/Scan)", "Hard Threshold (Printed/Clean)"], index=0)
-        dpi = st.select_slider("Scan DPI", options=[150, 200, 300], value=250)
+        dpi = st.select_slider("Scan DPI", options=[150, 200, 250, 300], value=250)
         psm = st.selectbox("OCR Layout Mode", options=[6, 4, 3, 11], index=0)
         chunk_size = st.slider("Chunk Size", 300, 1500, 700, 100)
         overlap = st.slider("Overlap", 0, 300, 120, 20)
