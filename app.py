@@ -116,7 +116,7 @@ def run_ocr(
     return clean_ocr_text(raw_text)
 
 
-def extract_with_gemini_vision(img: Image.Image, api_key: str, model_name: str = "gemini-2.5-flash") -> str:
+def extract_with_gemini_vision(img: Image.Image, api_key: str, model_name: str = "gemini-3.1-flash") -> str:
     client = genai.Client(api_key=api_key)
     prompt = (
         "You are reading a student study page (which may include handwritten notes, code, or diagrams). "
@@ -374,7 +374,7 @@ with st.sidebar:
     )
     gemini_model = st.selectbox(
         "Gemini Vision Model",
-        options=["gemini-2.5-flash", "gemini-2.5-pro"],
+        options=["gemini-3.1-flash", "gemini-3.1-flash-lite"],
         index=0,
     )
     if not gemini_api_key:
