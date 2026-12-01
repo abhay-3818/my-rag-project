@@ -136,6 +136,25 @@ def extract_with_vision(
     return "", preferred_model
 
 
+@st.cache_data(show_spinner="Rendering page preview...")
+def render_page_preview_bytes(file_name: str, file_bytes: bytes, page_num: int, dpi: int = 160) -> bytes | None:
+    ext = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
+    if ext in {"png", "jpg", "jpeg", "webp"}:
+        img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+    try:
+        if 1 <= page_num <= len(doc):
+            pix = doc[page_num - 1].get_pixmap(dpi=dpi)
+            return pix.tobytes("png")
+    finally:
+        doc.close()
+    return None
+
+
 @st.cache_data(show_spinner="Extracting and checking pages...")
 def process_document(
     file_name: str,
@@ -201,6 +220,21 @@ def process_document(
     return pages
 
 
+def apply_page_overrides(pages: list[dict], overrides: dict[int, dict]) -> list[dict]:
+    if not overrides:
+        return pages
+    updated = []
+    for p in pages:
+        pno = p["page"]
+        if pno in overrides:
+            merged = dict(p)
+            merged.update(overrides[pno])
+            updated.append(merged)
+        else:
+            updated.append(p)
+    return updated
+
+
 def make_chunks(pages: list[dict], chunk_size: int = 700, overlap: int = 120) -> list[dict]:
     chunks = []
     cid = 0
@@ -262,7 +296,7 @@ def _clean_bullet_snippet(raw_snippet: str) -> str:
     return cleaned
 
 
-def format_answers(query: str, top_chunks: list[dict]) -> str:
+def format_extractive_answers(query: str, top_chunks: list[dict]) -> str:
     q_terms = _tokens(query)
     out = []
     for c in top_chunks:
@@ -275,6 +309,55 @@ def format_answers(query: str, top_chunks: list[dict]) -> str:
     return "\n".join(out)
 
 
+def generate_grounded_answer(
+    query: str,
+    top_chunks: list[dict],
+    api_key: str,
+    preferred_model: str,
+) -> str | None:
+    if not api_key or not top_chunks:
+        return None
+
+    context_blocks = []
+    for c in top_chunks:
+        context_blocks.append(
+            f"[Page {c['page']} | Chunk #{c['chunk_id']}] ({c['method']}):\n{c['text']}"
+        )
+    context_str = "\n\n".join(context_blocks)
+
+    prompt = (
+        "Answer the student's question using ONLY the provided notes context below.\n"
+        "Rules:\n"
+        "1. Do NOT add outside facts or assumptions not present in the context.\n"
+        "2. Write clear, concise bullet points easy for a student to study.\n"
+        "3. End each bullet point with its exact citation like **[Page X | Chunk #Y]**.\n"
+        "4. If the context does not clearly answer the question, state what is found in the notes and cite the closest chunk.\n\n"
+        f"Question: {query}\n\n"
+        f"Notes Context:\n{context_str}"
+    )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        for model_name in _candidate_models(client, preferred_model):
+            try:
+                resp = client.models.generate_content(model=model_name, contents=prompt)
+                txt = (resp.text or "").strip()
+                if txt:
+                    return txt
+            except Exception as e:
+                if "404" in str(e) or "NOT_FOUND" in str(e):
+                    continue
+                raise
+    except Exception:
+        return None
+    return None
+
+
+if "page_overrides" not in st.session_state:
+    st.session_state.page_overrides = {}
+if "active_doc_key" not in st.session_state:
+    st.session_state.active_doc_key = ""
+
 api_key = get_gemini_api_key()
 
 with st.sidebar:
@@ -284,8 +367,18 @@ with st.sidebar:
         value=bool(api_key),
         help="Automatically uses Gemini Vision when scanned/handwritten pages look noisy or incomplete.",
     )
+    use_grounded_summary = st.toggle(
+        "Grounded Short Answer (AI)",
+        value=bool(api_key),
+        help="Summarizes only the matched notes into clean study bullets with citations.",
+    )
+    show_page_previews = st.toggle(
+        "Show Source Page Image Preview",
+        value=True,
+        help="Displays the scanned/rendered page image inside cited sources for visual verification.",
+    )
     if not api_key:
-        st.info("Add GEMINI_API_KEY in Streamlit Secrets for cleaner handwriting and diagram extraction.")
+        st.info("Add GEMINI_API_KEY in Streamlit Secrets for cleaner handwriting/diagram reading and grounded AI answers.")
 
     with st.expander("Advanced Settings (Optional)"):
         preferred_model = st.selectbox(
@@ -307,10 +400,16 @@ with st.sidebar:
 uploaded = st.file_uploader("Upload a PDF or Image", type=["pdf", "png", "jpg", "jpeg", "webp"])
 
 if uploaded is not None:
+    file_bytes = uploaded.getvalue()
+    doc_key = f"{uploaded.name}:{len(file_bytes)}"
+    if st.session_state.active_doc_key != doc_key:
+        st.session_state.active_doc_key = doc_key
+        st.session_state.page_overrides = {}
+
     try:
-        pages = process_document(
+        base_pages = process_document(
             uploaded.name,
-            uploaded.getvalue(),
+            file_bytes,
             smart_vision_enabled,
             api_key,
             preferred_model,
@@ -318,6 +417,7 @@ if uploaded is not None:
             psm,
             preprocess_mode,
         )
+        pages = apply_page_overrides(base_pages, st.session_state.page_overrides)
         chunks = make_chunks(pages, chunk_size=chunk_size, overlap=overlap)
         clear_pages = sum(1 for p in pages if not p["needs_attention"])
 
@@ -332,13 +432,63 @@ if uploaded is not None:
                 st.warning("No searchable text could be extracted from this file.")
             else:
                 top_chunks = search_chunks(question, chunks, top_k=top_k)
-                st.markdown("### Answer / Key Matches")
-                st.markdown(format_answers(question, top_chunks))
+
+                if use_grounded_summary and api_key:
+                    grounded = generate_grounded_answer(question, top_chunks, api_key, preferred_model)
+                    if grounded:
+                        st.markdown("### Grounded Answer (From Notes)")
+                        st.markdown(grounded)
+
+                st.markdown("### Key Matching Lines")
+                st.markdown(format_extractive_answers(question, top_chunks))
 
                 st.markdown("### Cited Sources")
                 for c in top_chunks:
                     with st.expander(f"Page {c['page']} — Chunk #{c['chunk_id']} ({c['method']})"):
                         st.write(c["text"])
+
+                        col1, col2 = st.columns([1, 1])
+                        with col1:
+                            if api_key and st.button(
+                                f"Re-scan Page {c['page']} with AI Vision",
+                                key=f"rescan_cited_{c['page']}_{c['chunk_id']}",
+                            ):
+                                preview_bytes = render_page_preview_bytes(uploaded.name, file_bytes, c["page"], dpi=220)
+                                if preview_bytes:
+                                    img_obj = Image.open(io.BytesIO(preview_bytes)).convert("RGB")
+                                    v_txt, v_mod = extract_with_vision(img_obj, api_key, preferred_model)
+                                    if v_txt.strip():
+                                        st.session_state.page_overrides[c["page"]] = {
+                                            "text": v_txt,
+                                            "method": f"Gemini Vision ({v_mod})",
+                                            "needs_attention": looks_garbled_or_incomplete(v_txt),
+                                        }
+                                        st.rerun()
+
+                        if show_page_previews:
+                            preview_bytes = render_page_preview_bytes(uploaded.name, file_bytes, c["page"], dpi=150)
+                            if preview_bytes:
+                                st.image(preview_bytes, caption=f"Page {c['page']} Preview", use_container_width=True)
+
+        with st.expander("Page-by-Page Status & Re-scan"):
+            for p in pages:
+                badge = "Clear" if not p["needs_attention"] else "Needs Check"
+                c1, c2 = st.columns([4, 1])
+                with c1:
+                    st.write(f"**Page {p['page']}** — `{p['method']}` — **{badge}**")
+                with c2:
+                    if api_key and st.button(f"Vision Page {p['page']}", key=f"rescan_page_{p['page']}"):
+                        preview_bytes = render_page_preview_bytes(uploaded.name, file_bytes, p["page"], dpi=220)
+                        if preview_bytes:
+                            img_obj = Image.open(io.BytesIO(preview_bytes)).convert("RGB")
+                            v_txt, v_mod = extract_with_vision(img_obj, api_key, preferred_model)
+                            if v_txt.strip():
+                                st.session_state.page_overrides[p["page"]] = {
+                                    "text": v_txt,
+                                    "method": f"Gemini Vision ({v_mod})",
+                                    "needs_attention": looks_garbled_or_incomplete(v_txt),
+                                }
+                                st.rerun()
 
         full_dump = "\n\n".join(f"--- Page {p['page']} [{p['method']}] ---\n{p['text']}" for p in pages)
         with st.expander("View Full Extracted Text & Download"):
