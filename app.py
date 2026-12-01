@@ -13,12 +13,16 @@ st.caption("Uses PyMuPDF, pypdf, Pillow preprocessing, and Tesseract OCR")
 def preprocess_for_ocr(img: Image.Image, threshold_value: int = 160) -> Image.Image:
     gray = ImageOps.grayscale(img)
     enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
-    # Binarize to reduce faint noise/background shading
     bw = enhanced.point(lambda x: 255 if x > threshold_value else 0, mode="1")
     return bw.convert("L")
 
 
-def run_ocr(img: Image.Image, enable_preprocess: bool, psm: int, threshold_value: int) -> str:
+def run_ocr(
+    img: Image.Image,
+    enable_preprocess: bool,
+    psm: int,
+    threshold_value: int,
+) -> str:
     target_img = preprocess_for_ocr(img, threshold_value) if enable_preprocess else img
     config = f"--oem 3 --psm {psm}"
     return pytesseract.image_to_string(target_img, config=config).strip()
@@ -81,4 +85,55 @@ with st.sidebar:
         ["PyMuPDF (Recommended)", "pypdf (Text only)", "Image OCR (Tesseract)"],
     )
     use_ocr_fallback = st.checkbox("OCR scanned PDF pages", value=True)
-    enable
+    enable_preprocess = st.checkbox("Image preprocessing (contrast + threshold)", value=True)
+    dpi = st.select_slider("PDF Render DPI (for OCR)", options=[150, 200, 300], value=300)
+    psm = st.selectbox(
+        "Tesseract PSM Mode",
+        options=[6, 4, 3, 11],
+        index=0,
+        help="6 = Uniform block of text, 4 = Single column variable sizes, 3 = Fully auto, 11 = Sparse text",
+    )
+    threshold_value = st.slider(
+        "Threshold (clean background)",
+        min_value=80,
+        max_value=220,
+        value=160,
+        step=5,
+    )
+
+uploaded_file = st.file_uploader(
+    "Upload a PDF or Image",
+    type=["pdf", "png", "jpg", "jpeg", "webp"],
+)
+
+if uploaded_file is not None:
+    file_bytes = uploaded_file.getvalue()
+
+    try:
+        if mode == "Image OCR (Tesseract)":
+            st.image(file_bytes, caption="Uploaded Image", use_container_width=True)
+            result = extract_from_image(file_bytes, enable_preprocess, psm, threshold_value)
+        elif mode == "pypdf (Text only)":
+            result = extract_with_pypdf(file_bytes)
+        else:
+            result = extract_with_pymupdf(
+                file_bytes,
+                use_ocr_fallback,
+                enable_preprocess,
+                dpi,
+                psm,
+                threshold_value,
+            )
+
+        st.subheader("Extracted Output")
+        st.text_area("Result", value=result, height=400)
+        st.download_button(
+            label="Download Extracted Text",
+            data=result,
+            file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_extracted.txt",
+            mime="text/plain",
+        )
+
+    except pytesseract.TesseractNotFoundError:
+        st.error(
+            "Tesseract binary nahi mila. Check karo ki `packages.
