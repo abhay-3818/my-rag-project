@@ -53,6 +53,7 @@ def looks_garbled_or_incomplete(text: str) -> bool:
         "now", "old", "see", "two", "way", "who", "boy", "did", "its", "let",
         "put", "say", "she", "too", "use", "tree", "node", "root", "left",
         "right", "order", "binary", "traversal", "sub", "subtree", "visit",
+        "register", "processor", "memory", "instruction", "data", "load", "cpu",
     }
 
     known_hits = sum(1 for w in words if w.lower() in common_words)
@@ -115,8 +116,8 @@ def extract_with_vision(
     prompt = (
         "Transcribe this study page cleanly and accurately. "
         "Start directly with the text content—do NOT write intro phrases like 'Based on the image'. "
-        "Use proper English/DSA terms (Tree, Binary Tree, Root, Left Subtree, Right Subtree, Preorder, Inorder, Postorder, Traversal) "
-        "and avoid garbled symbols or random letters. Describe any diagram or tree nodes clearly."
+        "Use proper English/DSA/COA words and avoid garbled symbols or random letters. "
+        "Describe any diagram, register flow, or tree nodes clearly."
     )
     last_err = None
     for model_name in _candidate_models(client, preferred_model):
@@ -253,13 +254,22 @@ def search_chunks(query: str, chunks: list[dict], top_k: int = 4) -> list[dict]:
     return matched if matched else [scored[0][1]]
 
 
+def _clean_bullet_snippet(raw_snippet: str) -> str:
+    cleaned = re.sub(r"^[\s•●▪◦\-–—*.,;:]+", "", (raw_snippet or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned
+
+
 def format_answers(query: str, top_chunks: list[dict]) -> str:
     q_terms = _tokens(query)
     out = []
     for c in top_chunks:
         sents = re.split(r"(?<=[.!?।])\s+", c["text"])
         sents.sort(key=lambda s: len(q_terms & _tokens(s)), reverse=True)
-        snippet = " ".join(sents[:2]).strip() or c["text"][:240]
+        raw_snippet = " ".join(sents[:2]).strip() or c["text"][:240]
+        snippet = _clean_bullet_snippet(raw_snippet)
         warn = " *(Check source page—scan may have handwriting/diagram noise)*" if c["needs_attention"] else ""
         out.append(f"- {snippet} **[Page {c['page']} | Chunk #{c['chunk_id']}]**{warn}")
     return "\n".join(out)
@@ -315,7 +325,7 @@ if uploaded is not None:
 
         question = st.text_input(
             "Ask a question from the uploaded document",
-            placeholder="e.g., What is inorder traversal or binary tree?",
+            placeholder="e.g., What is a register or inorder traversal?",
         )
         if question.strip():
             if not chunks:
