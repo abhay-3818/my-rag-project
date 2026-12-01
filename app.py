@@ -23,7 +23,6 @@ def get_gemini_api_key() -> str:
 
 
 def clean_ocr_text(text: str) -> str:
-    """Cleans common OCR noise from scanned/handwritten notes while keeping readable text."""
     if not text:
         return ""
 
@@ -43,9 +42,6 @@ def clean_ocr_text(text: str) -> str:
 
 
 def diagnose_page_quality(text: str, used_ocr: bool) -> dict:
-    """
-    Checks a single page's extracted text and identifies likely issues for students.
-    """
     words = re.findall(r"[A-Za-z0-9]+", text or "")
     word_count = len(words)
 
@@ -54,7 +50,7 @@ def diagnose_page_quality(text: str, used_ocr: bool) -> dict:
             "status": "failed",
             "is_low_text": True,
             "reason": "Bilkul text extract nahi hua (page blank, bahut zyada blur/dark, ya OCR unreadable ho sakta hai).",
-            "fix": "GEMINI_API_KEY add karein ya page ko clear scan/photo ke saath upload karein.",
+            "fix": "GEMINI_API_KEY check karein ya clear scan/photo upload karein.",
         }
 
     alpha_words = [w for w in words if re.search(r"[A-Za-z]{2,}", w)]
@@ -90,7 +86,6 @@ def preprocess_for_ocr(
     preprocess_style: str = "Gentle (Handwriting/Scan)",
     threshold_value: int = 160,
 ) -> Image.Image:
-    """Prepares scanned or handwritten page images for better Tesseract recognition."""
     gray = ImageOps.grayscale(img)
 
     if preprocess_style == "Gentle (Handwriting/Scan)":
@@ -122,7 +117,6 @@ def run_ocr(
 
 
 def extract_with_gemini_vision(img: Image.Image, api_key: str, model_name: str = "gemini-2.5-flash") -> str:
-    """Uses Gemini Vision to transcribe handwritten notes, code, and diagrams cleanly."""
     client = genai.Client(api_key=api_key)
     prompt = (
         "You are reading a student study page (which may include handwritten notes, code, or diagrams). "
@@ -152,13 +146,10 @@ def extract_pages_structured(
     gemini_api_key: str,
     gemini_model: str,
 ) -> list[dict]:
-    """
-    Returns list of dicts with extracted text, method used, and page-level diagnostics.
-    """
     ext = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
     pages_data: list[dict] = []
 
-    def maybe_vision_enhance(img: Image.Image, current_text: str, used_ocr: bool, page_num: int) -> tuple[str, str]:
+    def maybe_vision_enhance(img: Image.Image, current_text: str, used_ocr: bool):
         diag = diagnose_page_quality(current_text, used_ocr=used_ocr)
         method = "OCR" if used_ocr else "Embedded Text"
 
@@ -184,7 +175,7 @@ def extract_pages_structured(
     if mode == "Image OCR (Tesseract)" or ext in {"png", "jpg", "jpeg", "webp"}:
         image = Image.open(io.BytesIO(file_bytes)).convert("RGB")
         text = run_ocr(image, enable_preprocess, preprocess_style, psm, threshold_value)
-        text, method, diag = maybe_vision_enhance(image, text, used_ocr=True, page_num=1)
+        text, method, diag = maybe_vision_enhance(image, text, used_ocr=True)
         pages_data.append({
             "page": 1,
             "text": text,
@@ -206,7 +197,6 @@ def extract_pages_structured(
             })
         return pages_data
 
-    # Default: PyMuPDF with OCR + optional Gemini Vision fallback
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     for page_num in range(len(doc)):
         page = doc[page_num]
@@ -229,7 +219,7 @@ def extract_pages_structured(
             if pil_img is None:
                 pix = page.get_pixmap(dpi=max(150, min(dpi, 200)))
                 pil_img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
-            text, method, diag = maybe_vision_enhance(pil_img, text, used_ocr=used_ocr, page_num=page_num + 1)
+            text, method, diag = maybe_vision_enhance(pil_img, text, used_ocr=used_ocr)
 
         pages_data.append({
             "page": page_num + 1,
@@ -255,9 +245,6 @@ def pages_to_full_text(pages_data: list[dict]) -> str:
 
 
 def create_chunks(pages_data: list[dict], chunk_size: int = 700, overlap: int = 120) -> list[dict]:
-    """
-    Creates overlapping chunks with page and chunk_id metadata, preferring clean boundaries.
-    """
     chunks: list[dict] = []
     chunk_id = 0
 
@@ -330,9 +317,6 @@ def retrieve_top_chunks(query: str, chunks: list[dict], top_k: int = 4) -> list[
 
 
 def build_extractive_answer(query: str, top_chunks: list[dict]) -> str:
-    """
-    Builds a citation-backed summary from retrieved chunks.
-    """
     query_terms = _tokenize(query)
     lines = []
 
@@ -402,3 +386,83 @@ with st.sidebar:
     top_k = st.slider("Top Chunks to Retrieve", min_value=1, max_value=8, value=4)
 
 uploaded_file = st.file_uploader(
+    "Upload a PDF or Image",
+    type=["pdf", "png", "jpg", "jpeg", "webp"],
+)
+
+if uploaded_file is not None:
+    file_bytes = uploaded_file.getvalue()
+
+    try:
+        pages_data = extract_pages_structured(
+            uploaded_file.name,
+            file_bytes,
+            mode,
+            use_ocr_fallback,
+            enable_preprocess,
+            preprocess_style,
+            dpi,
+            psm,
+            threshold_value,
+            use_gemini_vision,
+            gemini_api_key,
+            gemini_model,
+        )
+        full_text = pages_to_full_text(pages_data)
+        chunks = create_chunks(pages_data, chunk_size=chunk_size, overlap=overlap)
+
+        problem_pages = [p for p in pages_data if p.get("status") != "ok"]
+        ok_count = len(pages_data) - len(problem_pages)
+
+        st.success(
+            f"Processed {len(pages_data)} page(s) ({ok_count} clear, {len(problem_pages)} need attention) -> {len(chunks)} searchable chunk(s)."
+        )
+
+        if problem_pages:
+            with st.expander("PDF Scan & Extraction Report (Kya dikkat aayi aur kaise sudharein?)", expanded=True):
+                for p in problem_pages:
+                    st.warning(
+                        f"**Page {p['page']} [{p.get('method', 'Text')}]:** {p['reason']}\n\n"
+                        f"**Sudhar / Fix:** {p['fix']}"
+                    )
+
+        st.subheader("Ask Questions With Citations")
+        question = st.text_input(
+            "Ask a question from the uploaded document",
+            placeholder="e.g., What is preorder or inorder traversal?",
+        )
+
+        if question.strip():
+            if not chunks:
+                st.warning(
+                    "Is PDF/image se koi searchable text nahi nikal paya. "
+                    "Kripya check karein ki file blank/blur/locked toh nahi hai ya GEMINI_API_KEY / OCR settings check karein."
+                )
+            else:
+                top_chunks = retrieve_top_chunks(question, chunks, top_k=top_k)
+
+                st.markdown("### Answer / Key Matches")
+                st.markdown(build_extractive_answer(question, top_chunks))
+
+                st.markdown("### Cited Sources")
+                for c in top_chunks:
+                    with st.expander(f"Page {c['page']} — Chunk #{c['chunk_id']} ({c.get('method', 'Text')})"):
+                        if c.get("status") != "ok":
+                            st.caption(f"Note: {c.get('reason')}")
+                        st.write(c["text"])
+
+        with st.expander("View Full Extracted Text & Download"):
+            st.text_area("Result", value=full_text, height=300)
+            st.download_button(
+                label="Download Extracted Text",
+                data=full_text,
+                file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_extracted.txt",
+                mime="text/plain",
+            )
+
+    except pytesseract.TesseractNotFoundError:
+        st.error("Tesseract binary nahi mila. packages.txt mein tesseract-ocr check karo.")
+    except Exception as e:
+        st.error(f"Error while processing file: {e}")
+else:
+    st.info("Upar se ek PDF ya image upload karo.")
