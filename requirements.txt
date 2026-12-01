@@ -4,3 +4,4 @@ pypdf
 pytesseract
 Pillow
 scikit-learn
+google-genai
