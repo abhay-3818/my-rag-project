@@ -1,5 +1,5 @@
 import io
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageOps
 import pypdf
 import pymupdf
 import pytesseract
@@ -7,11 +7,32 @@ import streamlit as st
 
 st.set_page_config(page_title="PDF & OCR Extractor", layout="wide")
 st.title("PDF & Image Text / OCR Extractor")
-st.caption("Uses PyMuPDF, pypdf, Pillow, and Tesseract OCR")
+st.caption("Uses PyMuPDF, pypdf, Pillow preprocessing, and Tesseract OCR")
+
+
+def preprocess_for_ocr(img: Image.Image, threshold_value: int = 160) -> Image.Image:
+    gray = ImageOps.grayscale(img)
+    enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
+    # Binarize to reduce faint noise/background shading
+    bw = enhanced.point(lambda x: 255 if x > threshold_value else 0, mode="1")
+    return bw.convert("L")
+
+
+def run_ocr(img: Image.Image, enable_preprocess: bool, psm: int, threshold_value: int) -> str:
+    target_img = preprocess_for_ocr(img, threshold_value) if enable_preprocess else img
+    config = f"--oem 3 --psm {psm}"
+    return pytesseract.image_to_string(target_img, config=config).strip()
 
 
 @st.cache_data(show_spinner="Extracting text with PyMuPDF...")
-def extract_with_pymupdf(file_bytes: bytes, enable_ocr: bool) -> str:
+def extract_with_pymupdf(
+    file_bytes: bytes,
+    enable_ocr: bool,
+    enable_preprocess: bool,
+    dpi: int,
+    psm: int,
+    threshold_value: int,
+) -> str:
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     chunks = []
 
@@ -20,9 +41,9 @@ def extract_with_pymupdf(file_bytes: bytes, enable_ocr: bool) -> str:
         text = page.get_text("text").strip()
 
         if not text and enable_ocr:
-            pix = page.get_pixmap(dpi=200)
+            pix = page.get_pixmap(dpi=dpi)
             img = Image.open(io.BytesIO(pix.tobytes("png")))
-            text = pytesseract.image_to_string(img).strip()
+            text = run_ocr(img, enable_preprocess, psm, threshold_value)
 
         chunks.append(f"--- Page {page_num + 1} ---\n{text if text else '[No text found]'}")
 
@@ -43,9 +64,14 @@ def extract_with_pypdf(file_bytes: bytes) -> str:
 
 
 @st.cache_data(show_spinner="Running OCR on image...")
-def extract_from_image(file_bytes: bytes) -> str:
+def extract_from_image(
+    file_bytes: bytes,
+    enable_preprocess: bool,
+    psm: int,
+    threshold_value: int,
+) -> str:
     image = Image.open(io.BytesIO(file_bytes))
-    return pytesseract.image_to_string(image).strip() or "[No text detected]"
+    return run_ocr(image, enable_preprocess, psm, threshold_value) or "[No text detected]"
 
 
 with st.sidebar:
@@ -55,36 +81,4 @@ with st.sidebar:
         ["PyMuPDF (Recommended)", "pypdf (Text only)", "Image OCR (Tesseract)"],
     )
     use_ocr_fallback = st.checkbox("OCR scanned PDF pages", value=True)
-
-uploaded_file = st.file_uploader(
-    "Upload a PDF or Image",
-    type=["pdf", "png", "jpg", "jpeg", "webp"],
-)
-
-if uploaded_file is not None:
-    file_bytes = uploaded_file.getvalue()
-
-    try:
-        if mode == "Image OCR (Tesseract)":
-            st.image(file_bytes, caption="Uploaded Image", use_container_width=True)
-            result = extract_from_image(file_bytes)
-        elif mode == "pypdf (Text only)":
-            result = extract_with_pypdf(file_bytes)
-        else:
-            result = extract_with_pymupdf(file_bytes, use_ocr_fallback)
-
-        st.subheader("Extracted Output")
-        st.text_area("Result", value=result, height=400)
-        st.download_button(
-            label="Download Extracted Text",
-            data=result,
-            file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_extracted.txt",
-            mime="text/plain",
-        )
-
-    except pytesseract.TesseractNotFoundError:
-        st.error("Tesseract binary nahi mila. Check karo ki `packages.txt` mein `tesseract-ocr` likha hai aur app reboot hua hai.")
-    except Exception as e:
-        st.error(f"Error while processing file: {e}")
-else:
-    st.info("Upar se ek PDF ya image upload karo.")
+    enable
