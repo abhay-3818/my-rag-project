@@ -8,9 +8,9 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 import streamlit as st
 
-st.set_page_config(page_title="Student Notes & Citation Assistant", layout="wide")
-st.title("Student Notes & Citation Assistant")
-st.caption("Apne notes (PDF ya photo) upload karo aur page-wise citation ke saath sawaal poochho")
+st.set_page_config(page_title="Document RAG & Citation Assistant", layout="wide")
+st.title("Document RAG & Citation Assistant")
+st.caption("PDF / Image Extraction (PyMuPDF, Tesseract OCR + Gemini Vision) + Chunking, Search & Citations")
 
 
 def get_gemini_api_key() -> str:
@@ -61,7 +61,6 @@ def looks_garbled_or_incomplete(text: str) -> bool:
     noisy_tokens = [t for t in tokens if re.search(r"[@#%^&*_=+~`|<>\\©£]", t)]
     symbol_ratio = len(noisy_tokens) / max(1, len(tokens))
 
-    # Short choppy words like 2-letter nonsense
     short_choppy = sum(1 for w in words if len(w) <= 2 and w.lower() not in common_words)
     choppy_ratio = short_choppy / max(1, len(words))
 
@@ -114,10 +113,10 @@ def extract_with_vision(
 ) -> tuple[str, str]:
     client = genai.Client(api_key=api_key)
     prompt = (
-        "Transcribe this student study page cleanly and accurately. "
-        "Start directly with the notes content—do NOT write intro phrases like 'Based on the image'. "
-        "Use proper English/DSA words (Tree, Binary Tree, Root, Left Subtree, Right Subtree, Preorder, Inorder, Postorder, Traversal) "
-        "and avoid garbled symbols or random letters. Describe any tree/diagram nodes and structure clearly."
+        "Transcribe this study page cleanly and accurately. "
+        "Start directly with the text content—do NOT write intro phrases like 'Based on the image'. "
+        "Use proper English/DSA terms (Tree, Binary Tree, Root, Left Subtree, Right Subtree, Preorder, Inorder, Postorder, Traversal) "
+        "and avoid garbled symbols or random letters. Describe any diagram or tree nodes clearly."
     )
     last_err = None
     for model_name in _candidate_models(client, preferred_model):
@@ -136,7 +135,7 @@ def extract_with_vision(
     return "", preferred_model
 
 
-@st.cache_data(show_spinner="Notes padhe ja rahe hain...")
+@st.cache_data(show_spinner="Extracting and checking pages...")
 def process_document(
     file_name: str,
     file_bytes: bytes,
@@ -162,10 +161,10 @@ def process_document(
                 )
                 if vision_text.strip():
                     final_text = vision_text
-                    method = f"AI Notes Reader ({used_model})"
+                    method = f"Gemini Vision ({used_model})"
                     needs_attention = looks_garbled_or_incomplete(final_text)
             except Exception as e:
-                final_text = f"{final_text}\n[Note: AI Vision temporarily unavailable: {e}]".strip()
+                final_text = f"{final_text}\n[Note: Gemini Vision unavailable: {e}]".strip()
 
         return {
             "page": page_num,
@@ -261,7 +260,7 @@ def format_answers(query: str, top_chunks: list[dict]) -> str:
         sents = re.split(r"(?<=[.!?।])\s+", c["text"])
         sents.sort(key=lambda s: len(q_terms & _tokens(s)), reverse=True)
         snippet = " ".join(sents[:2]).strip() or c["text"][:240]
-        warn = " *(Tip: Ye page thoda dhundhla/handwritten hai, neeche source check karein)*" if c["needs_attention"] else ""
+        warn = " *(Check source page—scan may have handwriting/diagram noise)*" if c["needs_attention"] else ""
         out.append(f"- {snippet} **[Page {c['page']} | Chunk #{c['chunk_id']}]**{warn}")
     return "\n".join(out)
 
@@ -273,14 +272,14 @@ with st.sidebar:
     smart_vision_enabled = st.toggle(
         "Smart Handwriting & Diagram Reader",
         value=bool(api_key),
-        help="Handwritten notes ya diagrams kharab scan hon toh automatically AI se clean read karega.",
+        help="Automatically uses Gemini Vision when scanned/handwritten pages look noisy or incomplete.",
     )
     if not api_key:
-        st.info("Secrets mein GEMINI_API_KEY add karne par handwriting & diagrams aur behtar padhe jayenge.")
+        st.info("Add GEMINI_API_KEY in Streamlit Secrets for cleaner handwriting and diagram extraction.")
 
     with st.expander("Advanced Settings (Optional)"):
         preferred_model = st.selectbox(
-            "AI Model",
+            "Gemini Model",
             ["gemini-3.1-flash", "gemini-3.1-flash-lite", "gemini-2.5-flash"],
             index=0,
         )
@@ -289,13 +288,13 @@ with st.sidebar:
             ["Gentle (Handwriting/Scan)", "Hard Threshold (Printed/Clean)"],
             index=0,
         )
-        dpi = st.select_slider("Scan DPI", options=[150, 200, 250, 300], value=250)
-        psm = st.selectbox("OCR Layout Mode", options=[6, 4, 3, 11], index=0)
-        chunk_size = st.slider("Chunk Size", 300, 1500, 700, 100)
-        overlap = st.slider("Overlap", 0, 300, 120, 20)
-        top_k = st.slider("Top Matches", 1, 8, 4)
+        dpi = st.select_slider("PDF Render DPI", options=[150, 200, 250, 300], value=250)
+        psm = st.selectbox("Tesseract PSM Mode", options=[6, 4, 3, 11], index=0)
+        chunk_size = st.slider("Chunk Size (chars)", 300, 1500, 700, 100)
+        overlap = st.slider("Chunk Overlap (chars)", 0, 300, 120, 20)
+        top_k = st.slider("Top Chunks to Retrieve", 1, 8, 4)
 
-uploaded = st.file_uploader("Apni PDF ya Image upload karo", type=["pdf", "png", "jpg", "jpeg", "webp"])
+uploaded = st.file_uploader("Upload a PDF or Image", type=["pdf", "png", "jpg", "jpeg", "webp"])
 
 if uploaded is not None:
     try:
@@ -312,32 +311,35 @@ if uploaded is not None:
         chunks = make_chunks(pages, chunk_size=chunk_size, overlap=overlap)
         clear_pages = sum(1 for p in pages if not p["needs_attention"])
 
-        st.success(f"{len(pages)} page(s) processed ({clear_pages} clear) • {len(chunks)} searchable sections ready.")
+        st.success(f"{len(pages)} page(s) processed ({clear_pages} clear) • {len(chunks)} searchable chunk(s) ready.")
 
-        question = st.text_input("Apna sawaal likho", placeholder="Jaise: What is inorder traversal or binary tree?")
+        question = st.text_input(
+            "Ask a question from the uploaded document",
+            placeholder="e.g., What is inorder traversal or binary tree?",
+        )
         if question.strip():
             if not chunks:
-                st.warning("Is file se text nahi nikal paya. Kripya clear scan/PDF upload karein.")
+                st.warning("No searchable text could be extracted from this file.")
             else:
                 top_chunks = search_chunks(question, chunks, top_k=top_k)
-                st.markdown("### Matching Points")
+                st.markdown("### Answer / Key Matches")
                 st.markdown(format_answers(question, top_chunks))
 
-                st.markdown("### Source Pages")
+                st.markdown("### Cited Sources")
                 for c in top_chunks:
                     with st.expander(f"Page {c['page']} — Chunk #{c['chunk_id']} ({c['method']})"):
                         st.write(c["text"])
 
         full_dump = "\n\n".join(f"--- Page {p['page']} [{p['method']}] ---\n{p['text']}" for p in pages)
-        with st.expander("Poora Extracted Text Dekho / Download Karo"):
-            st.text_area("Extracted Notes", value=full_dump, height=260)
+        with st.expander("View Full Extracted Text & Download"):
+            st.text_area("Extracted Text", value=full_dump, height=260)
             st.download_button(
-                "Download Text (.txt)",
+                "Download Extracted Text",
                 data=full_dump,
-                file_name=f"{uploaded.name.rsplit('.', 1)[0]}_notes.txt",
+                file_name=f"{uploaded.name.rsplit('.', 1)[0]}_extracted.txt",
                 mime="text/plain",
             )
     except Exception as e:
-        st.error(f"File process karte waqt problem aayi: {e}")
+        st.error(f"Error while processing file: {e}")
 else:
-    st.info("Shuru karne ke liye upar PDF ya image upload karo.")
+    st.info("Upload a PDF or image above to get started.")
