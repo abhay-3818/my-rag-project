@@ -13,8 +13,83 @@ st.title("Document RAG & Citation Assistant")
 st.caption("PDF / Image Extraction (PyMuPDF, pypdf, Tesseract OCR) + Chunking, Search & Citations")
 
 
-def preprocess_for_ocr(img: Image.Image, threshold_value: int = 160) -> Image.Image:
+def clean_ocr_text(text: str) -> str:
+    """Cleans common OCR noise from scanned/handwritten notes while keeping readable text."""
+    if not text:
+        return ""
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[~|_`^=]{2,}", " ", text)
+    text = re.sub(r"(?<!\S)[~|`^](?!\S)", " ", text)
+
+    cleaned_lines = []
+    for line in text.split("\n"):
+        line = re.sub(r"[ \t]+", " ", line).strip()
+        if line:
+            cleaned_lines.append(line)
+
+    merged = "\n".join(cleaned_lines)
+    merged = re.sub(r"\n{3,}", "\n\n", merged)
+    return merged.strip()
+
+
+def diagnose_page_quality(text: str, used_ocr: bool) -> dict:
+    """
+    Checks a single page's extracted text and identifies likely issues for students.
+    """
+    words = re.findall(r"[A-Za-z0-9]+", text or "")
+    word_count = len(words)
+
+    if word_count == 0:
+        return {
+            "status": "failed",
+            "is_low_text": True,
+            "reason": "Bilkul text extract nahi hua (page blank, bahut zyada blur/dark, ya OCR off/unreadable ho sakta hai).",
+            "fix": "Page ko clear light mein scan karein ya OCR settings (DPI 300, Gentle mode) check karein.",
+        }
+
+    alpha_words = [w for w in words if re.search(r"[A-Za-z]{2,}", w)]
+    short_noise_words = [w for w in words if len(w) == 1 and w.lower() not in {"a", "i"}]
+    noise_ratio = len(short_noise_words) / max(1, word_count)
+
+    if word_count < 15:
+        return {
+            "status": "low_text",
+            "is_low_text": True,
+            "reason": f"Sirf {word_count} words mile—lagta hai page par diagram/drawing zyada hai ya scan/handwriting kam saaf hai.",
+            "fix": "Diagram wale pages ke liye original page/diagram dekhein, aur text ke liye clear scan upload karein.",
+        }
+
+    if used_ocr and (noise_ratio > 0.25 or len(alpha_words) < max(5, word_count // 4)):
+        return {
+            "status": "noisy_ocr",
+            "is_low_text": False,
+            "reason": "OCR text mein kaafi noise/broken words aaye hain (handwriting, shadow, ya low contrast ki wajah se).",
+            "fix": "Sidebar mein DPI = 300, 'Gentle (Handwriting/Scan)' mode, ya alag PSM (6 / 4 / 11) try karein.",
+        }
+
+    return {
+        "status": "ok",
+        "is_low_text": False,
+        "reason": "Text clear aur searchable form mein extract ho gaya hai.",
+        "fix": "",
+    }
+
+
+def preprocess_for_ocr(
+    img: Image.Image,
+    preprocess_style: str = "Gentle (Handwriting/Scan)",
+    threshold_value: int = 160,
+) -> Image.Image:
+    """Prepares scanned or handwritten page images for better Tesseract recognition."""
     gray = ImageOps.grayscale(img)
+
+    if preprocess_style == "Gentle (Handwriting/Scan)":
+        auto_img = ImageOps.autocontrast(gray, cutoff=1)
+        enhanced = ImageEnhance.Contrast(auto_img).enhance(1.35)
+        sharpened = ImageEnhance.Sharpness(enhanced).enhance(1.2)
+        return sharpened
+
     enhanced = ImageEnhance.Contrast(gray).enhance(1.8)
     bw = enhanced.point(lambda x: 255 if x > threshold_value else 0, mode="1")
     return bw.convert("L")
@@ -23,56 +98,85 @@ def preprocess_for_ocr(img: Image.Image, threshold_value: int = 160) -> Image.Im
 def run_ocr(
     img: Image.Image,
     enable_preprocess: bool,
+    preprocess_style: str,
     psm: int,
     threshold_value: int,
 ) -> str:
-    target_img = preprocess_for_ocr(img, threshold_value) if enable_preprocess else img
+    target_img = (
+        preprocess_for_ocr(img, preprocess_style=preprocess_style, threshold_value=threshold_value)
+        if enable_preprocess
+        else img
+    )
     config = f"--oem 3 --psm {psm}"
-    return pytesseract.image_to_string(target_img, config=config).strip()
+    raw_text = pytesseract.image_to_string(target_img, config=config)
+    return clean_ocr_text(raw_text)
 
 
-@st.cache_data(show_spinner="Extracting pages...")
+@st.cache_data(show_spinner="Extracting and checking pages...")
 def extract_pages_structured(
     file_name: str,
     file_bytes: bytes,
     mode: str,
     enable_ocr: bool,
     enable_preprocess: bool,
+    preprocess_style: str,
     dpi: int,
     psm: int,
     threshold_value: int,
 ) -> list[dict]:
     """
-    Returns list of dicts: [{"page": int, "text": str}]
+    Returns list of dicts with extracted text and page-level diagnostic info.
     """
     ext = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
     pages_data: list[dict] = []
 
     if mode == "Image OCR (Tesseract)" or ext in {"png", "jpg", "jpeg", "webp"}:
         image = Image.open(io.BytesIO(file_bytes))
-        text = run_ocr(image, enable_preprocess, psm, threshold_value)
-        pages_data.append({"page": 1, "text": text})
+        text = run_ocr(image, enable_preprocess, preprocess_style, psm, threshold_value)
+        diag = diagnose_page_quality(text, used_ocr=True)
+        pages_data.append({
+            "page": 1,
+            "text": text,
+            "used_ocr": True,
+            **diag,
+        })
         return pages_data
 
     if mode == "pypdf (Text only)":
         reader = pypdf.PdfReader(io.BytesIO(file_bytes))
         for idx, page in enumerate(reader.pages):
-            text = (page.extract_text() or "").strip()
-            pages_data.append({"page": idx + 1, "text": text})
+            text = clean_ocr_text(page.extract_text() or "")
+            diag = diagnose_page_quality(text, used_ocr=False)
+            pages_data.append({
+                "page": idx + 1,
+                "text": text,
+                "used_ocr": False,
+                **diag,
+            })
         return pages_data
 
-    # Default: PyMuPDF with optional OCR fallback
+    # Default: PyMuPDF with OCR fallback for scanned/image PDFs
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     for page_num in range(len(doc)):
         page = doc[page_num]
-        text = (page.get_text("text") or "").strip()
+        text = clean_ocr_text(page.get_text("text") or "")
+        used_ocr = False
 
-        if not text and enable_ocr:
+        if len(text.split()) < 15 and enable_ocr:
             pix = page.get_pixmap(dpi=dpi)
             img = Image.open(io.BytesIO(pix.tobytes("png")))
-            text = run_ocr(img, enable_preprocess, psm, threshold_value)
+            ocr_text = run_ocr(img, enable_preprocess, preprocess_style, psm, threshold_value)
+            used_ocr = True
+            if len(ocr_text) >= len(text):
+                text = ocr_text
 
-        pages_data.append({"page": page_num + 1, "text": text})
+        diag = diagnose_page_quality(text, used_ocr=used_ocr)
+        pages_data.append({
+            "page": page_num + 1,
+            "text": text,
+            "used_ocr": used_ocr,
+            **diag,
+        })
 
     doc.close()
     return pages_data
@@ -81,14 +185,17 @@ def extract_pages_structured(
 def pages_to_full_text(pages_data: list[dict]) -> str:
     parts = []
     for item in pages_data:
-        txt = item["text"].strip()
-        parts.append(f"--- Page {item['page']} ---\n{txt if txt else '[No text found]'}")
+        txt = (item["text"] or "").strip()
+        status_note = ""
+        if item.get("status") != "ok":
+            status_note = f" [Issue: {item.get('reason', 'Low quality')}]"
+        parts.append(f"--- Page {item['page']}{status_note} ---\n{txt if txt else '[No text found]'}")
     return "\n\n".join(parts)
 
 
 def create_chunks(pages_data: list[dict], chunk_size: int = 700, overlap: int = 120) -> list[dict]:
     """
-    Creates overlapping chunks with page and chunk_id metadata.
+    Creates overlapping chunks with page and chunk_id metadata, preferring clean boundaries.
     """
     chunks: list[dict] = []
     chunk_id = 0
@@ -104,24 +211,36 @@ def create_chunks(pages_data: list[dict], chunk_size: int = 700, overlap: int = 
 
         while start < total_len:
             end = min(start + chunk_size, total_len)
+
+            if end < total_len:
+                space_idx = clean_text.rfind(" ", start + int(chunk_size * 0.6), end)
+                if space_idx != -1 and space_idx > start:
+                    end = space_idx
+
             piece = clean_text[start:end].strip()
             if piece:
                 chunks.append({
                     "chunk_id": chunk_id,
                     "page": page_num,
                     "text": piece,
+                    "status": item.get("status", "ok"),
+                    "reason": item.get("reason", ""),
                 })
                 chunk_id += 1
 
-            if end == total_len:
+            if end >= total_len:
                 break
-            start += max(1, chunk_size - overlap)
+
+            next_start = max(start + 1, end - overlap)
+            if next_start <= start:
+                next_start = end
+            start = next_start
 
     return chunks
 
 
 def _tokenize(text: str) -> set[str]:
-    return set(re.findall(r"[a-zA-Z0-9]+", text.lower()))
+    return set(re.findall(r"[a-zA-Z0-9]+", (text or "").lower()))
 
 
 def retrieve_top_chunks(query: str, chunks: list[dict], top_k: int = 4) -> list[dict]:
@@ -140,7 +259,7 @@ def retrieve_top_chunks(query: str, chunks: list[dict], top_k: int = 4) -> list[
     for idx, chunk in enumerate(chunks):
         chunk_terms = _tokenize(chunk["text"])
         keyword_hits = len(query_terms & chunk_terms)
-        combined_score = float(scores[idx]) + (0.03 * keyword_hits)
+        combined_score = float(scores[idx]) + (0.05 * keyword_hits)
         scored_items.append((combined_score, chunk))
 
     scored_items.sort(key=lambda x: x[0], reverse=True)
@@ -163,7 +282,10 @@ def build_extractive_answer(query: str, top_chunks: list[dict]) -> str:
             reverse=True,
         )
         best_snippet = " ".join(ranked_sents[:2]).strip() or c["text"][:240]
-        lines.append(f"- {best_snippet} **[Page {c['page']} | Chunk #{c['chunk_id']}]**")
+        warning_note = ""
+        if c.get("status") in {"low_text", "noisy_ocr", "failed"}:
+            warning_note = f" *(Scan Note: {c.get('reason', 'Check source page')})*"
+        lines.append(f"- {best_snippet} **[Page {c['page']} | Chunk #{c['chunk_id']}]**{warning_note}")
 
     return "\n".join(lines)
 
@@ -174,8 +296,13 @@ with st.sidebar:
         "Extraction Engine",
         ["PyMuPDF (Recommended)", "pypdf (Text only)", "Image OCR (Tesseract)"],
     )
-    use_ocr_fallback = st.checkbox("OCR scanned PDF pages", value=True)
-    enable_preprocess = st.checkbox("Image preprocessing (contrast + threshold)", value=True)
+    use_ocr_fallback = st.checkbox("OCR scanned / low-text PDF pages", value=True)
+    enable_preprocess = st.checkbox("Image preprocessing for OCR", value=True)
+    preprocess_style = st.selectbox(
+        "OCR Preprocessing Style",
+        options=["Gentle (Handwriting/Scan)", "Hard Threshold (Printed/Clean)"],
+        index=0,
+    )
     dpi = st.select_slider("PDF Render DPI (for OCR)", options=[150, 200, 300], value=300)
     psm = st.selectbox(
         "Tesseract PSM Mode",
@@ -184,7 +311,7 @@ with st.sidebar:
         help="6 = Uniform block of text, 4 = Single column variable sizes, 3 = Fully auto, 11 = Sparse text",
     )
     threshold_value = st.slider(
-        "Threshold (clean background)",
+        "Threshold (for Hard Threshold mode)",
         min_value=80,
         max_value=220,
         value=160,
@@ -211,6 +338,7 @@ if uploaded_file is not None:
             mode,
             use_ocr_fallback,
             enable_preprocess,
+            preprocess_style,
             dpi,
             psm,
             threshold_value,
@@ -218,18 +346,35 @@ if uploaded_file is not None:
         full_text = pages_to_full_text(pages_data)
         chunks = create_chunks(pages_data, chunk_size=chunk_size, overlap=overlap)
 
-        st.success(f"Extracted {len(pages_data)} page(s) into {len(chunks)} searchable chunk(s).")
+        problem_pages = [p for p in pages_data if p.get("status") != "ok"]
+        ok_count = len(pages_data) - len(problem_pages)
+
+        st.success(
+            f"Processed {len(pages_data)} page(s) ({ok_count} clear, {len(problem_pages)} need attention) -> {len(chunks)} searchable chunk(s)."
+        )
+
+        # Transparent PDF Scan & Quality Report for Students
+        if problem_pages:
+            with st.expander("PDF Scan & Extraction Report (Kya dikkat aayi aur kaise sudharein?)", expanded=True):
+                for p in problem_pages:
+                    st.warning(
+                        f"**Page {p['page']}:** {p['reason']}\n\n"
+                        f"**Sudhar / Fix:** {p['fix']}"
+                    )
 
         # RAG Question & Citation Section
         st.subheader("Ask Questions With Citations")
         question = st.text_input(
             "Ask a question from the uploaded document",
-            placeholder="e.g., What is the main topic or definition explained here?",
+            placeholder="e.g., What is preorder or inorder traversal?",
         )
 
         if question.strip():
             if not chunks:
-                st.warning("Document mein koi searchable text nahi mila.")
+                st.warning(
+                    "Is PDF/image se koi searchable text nahi nikal paya. "
+                    "Kripya check karein ki file blank/blur/locked toh nahi hai ya OCR settings badal kar dekhein."
+                )
             else:
                 top_chunks = retrieve_top_chunks(question, chunks, top_k=top_k)
 
@@ -239,6 +384,8 @@ if uploaded_file is not None:
                 st.markdown("### Cited Sources")
                 for c in top_chunks:
                     with st.expander(f"Page {c['page']} — Chunk #{c['chunk_id']}"):
+                        if c.get("status") != "ok":
+                            st.caption(f"Note: {c.get('reason')}")
                         st.write(c["text"])
 
         # Raw Extracted Text Section
